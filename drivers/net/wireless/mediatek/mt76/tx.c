@@ -596,13 +596,6 @@ mt76_txq_send_burst(struct mt76_phy *phy, struct mt76_queue *q,
 	bool stop = false;
 	int idx;
 
-	if (test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
-		if (!(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
-			return 0;
-		if (ieee80211_txq_aql_pending(phy->hw, txq))
-			return 0;
-	}
-
 	if (mt76_wcid_tx_held(wcid))
 		return 0;
 
@@ -620,9 +613,6 @@ mt76_txq_send_burst(struct mt76_phy *phy, struct mt76_queue *q,
 	spin_unlock(&q->lock);
 	if (idx < 0)
 		return idx;
-
-	if (test_bit(MT_WCID_FLAG_PS, &wcid->flags))
-		goto out;
 
 	do {
 		if (test_bit(MT76_RESET, &phy->state) || phy->offchannel)
@@ -649,7 +639,6 @@ mt76_txq_send_burst(struct mt76_phy *phy, struct mt76_queue *q,
 		n_frames++;
 	} while (1);
 
-out:
 	spin_lock(&q->lock);
 	dev->queue_ops->kick(dev, q);
 	spin_unlock(&q->lock);
@@ -685,23 +674,9 @@ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
 
 		q = phy->q_tx[qid];
 
-		if (test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
-			if (!(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
-				continue;
-
-			if (!mt76_txq_stopped(q))
-				n_frames = mt76_txq_send_burst(phy, q, mtxq, wcid);
-
-			if (unlikely(n_frames < 0))
-				return n_frames;
-
-			/* an undrainable PS station would starve all others */
-			if (n_frames > 0 || mt76_txq_stopped(q))
-				ieee80211_return_txq(phy->hw, txq, false);
-
-			ret += n_frames;
+		if (test_bit(MT_WCID_FLAG_PS, &wcid->flags) &&
+		    !(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING))
 			continue;
-		}
 
 		if (mt76_wcid_tx_held(wcid))
 			continue;

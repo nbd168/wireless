@@ -843,8 +843,11 @@ mt76u_alloc_rx_queue(struct mt76_dev *dev, enum mt76_rxq_id qid)
 
 	spin_lock_init(&q->lock);
 	q->entry = devm_kzalloc_objs(dev->dev, *q->entry, MT_NUM_RX_ENTRIES);
-	if (!q->entry)
+	if (!q->entry) {
+		page_pool_destroy(q->page_pool);
+		q->page_pool = NULL;
 		return -ENOMEM;
+	}
 
 	q->ndesc = MT_NUM_RX_ENTRIES;
 	q->buf_size = PAGE_SIZE;

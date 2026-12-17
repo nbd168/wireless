@@ -154,7 +154,7 @@ static int mt7925_init_hardware(struct mt792x_dev *dev)
 		mt792x_init_reset(dev);
 	}
 
-	if (i == MT792x_MCU_INIT_RETRY_COUNT) {
+	if (ret) {
 		dev_err(dev->mt76.dev, "hardware init failed\n");
 		return ret;
 	}

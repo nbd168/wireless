@@ -457,6 +457,11 @@ mt7915_mac_fill_rx(struct mt7915_dev *dev, struct sk_buff *skb,
 			status->enc_flags |= RX_ENC_FLAG_LDPC;
 
 		status->chains = mt7915_band_chainmask(phy);
+		/* If the mt7915 is operating at 160Mhz BW, it's only operating at 2x2 */
+		if (is_mt7915(&dev->mt76) && (status->chains & 0x3) &&
+		    mphy->chandef.width >= NL80211_CHAN_WIDTH_80P80)
+			status->chains &= 0x3;
+
 		status->chain_signal[0] = to_rssi(MT_PRXV_RCPI0, v1);
 		status->chain_signal[1] = to_rssi(MT_PRXV_RCPI1, v1);
 		status->chain_signal[2] = to_rssi(MT_PRXV_RCPI2, v1);

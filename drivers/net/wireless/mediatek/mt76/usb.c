@@ -36,6 +36,19 @@ int __mt76u_vendor_request(struct mt76_dev *dev, u8 req, u8 req_type,
 
 		ret = usb_control_msg(udev, pipe, req, req_type, val,
 				      offset, buf, len, MT_VEND_REQ_TOUT_MS);
+		if (ret == -EPROTO && dev->usb.ctrl_eproto &&
+		    dev->usb.ctrl_timeout) {
+			/* The device may still be attached. Stop the register
+			 * access and let the driver reset it, as after a
+			 * timeout.
+			 */
+			atomic_set(&dev->bus_hung, true);
+			dev_info(dev->dev,
+				 "vendor request req:%02x off:%04x: %d, marking bus hung\n",
+				 req, offset, ret);
+			dev->usb.ctrl_timeout(dev, ret);
+			return ret;
+		}
 		if (ret == -ENODEV || ret == -EPROTO) {
 			if (!test_and_set_bit(MT76_REMOVED, &dev->phy.state) &&
 			    ret == -EPROTO)

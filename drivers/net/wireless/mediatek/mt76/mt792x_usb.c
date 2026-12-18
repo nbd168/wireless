@@ -317,6 +317,7 @@ void mt792xu_reset_work_init(struct mt792x_dev *dev)
 		mt792xu_reset_rec_get(interface_to_usbdev(usb_intf));
 	atomic_set(&dev->usb_reset_pending, 0);
 	dev->mt76.usb.ctrl_timeout = mt792xu_ctrl_timeout;
+	dev->mt76.usb.ctrl_eproto = true;
 }
 EXPORT_SYMBOL_GPL(mt792xu_reset_work_init);
 
@@ -582,7 +583,10 @@ static void mt792xu_wait_udma_idle(struct mt792x_dev *dev)
 
 	mt76_set(dev, MT_UDMA_WLCFG_0, MT_WL_RX_FLUSH);
 
-	/* after mt76_set() above, a device that is gone is marked removed */
+	/* After mt76_set() above, a device that is gone is marked removed.
+	 * One that got -EPROTO has its bus marked hung: the poll below then
+	 * reads 0 and returns at once.
+	 */
 	if (test_bit(MT76_REMOVED, &dev->mphy.state))
 		return;
 

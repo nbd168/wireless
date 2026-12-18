@@ -269,8 +269,8 @@ static int mt7925u_probe(struct usb_interface *usb_intf,
 	return 0;
 
 error:
-	mt76u_queues_deinit(&dev->mt76);
 	mt792xu_reset_work_cleanup(dev);
+	mt76u_queues_deinit(&dev->mt76);
 
 	usb_set_intfdata(usb_intf, NULL);
 
@@ -370,6 +370,12 @@ static void mt7925u_disconnect(struct usb_interface *usb_intf)
 	 * to go before it rather than after mt76_unregister_device() as on PCI.
 	 */
 	if (dev) {
+		/* The USB reset work may still be waiting to run. Disable it
+		 * before the teardown: once the driver has given up, it would
+		 * close the interfaces, and the reset record must not change
+		 * after the cleanup has read the device's state.
+		 */
+		mt792xu_reset_work_cleanup(dev);
 		cancel_work_sync(&dev->nan_deferred_work);
 		cancel_work_sync(&dev->clear_airtime_work);
 	}

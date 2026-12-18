@@ -454,8 +454,12 @@ struct mt792x_dev {
 	wait_queue_head_t wait;
 
 	struct work_struct init_work;
-	struct work_struct usb_reset_work;
+	struct delayed_work usb_reset_work;
+	u64 usb_probe_jiffies;
+	struct mt792xu_reset_rec *usb_reset_rec;
 	atomic_t usb_reset_pending;
+	int usb_reset_err;
+	bool usb_reset_stop;
 
 	u8 fw_debug;
 	u8 fw_features;

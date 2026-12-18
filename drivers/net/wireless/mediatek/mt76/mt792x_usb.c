@@ -4,8 +4,16 @@
  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
  */
 
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/list.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/notifier.h>
+#include <linux/rtnetlink.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/timekeeping.h>
 #include <linux/usb.h>
 
 #include "mt792x.h"
@@ -13,6 +21,135 @@
 
 #define MT792X_USB_TX_TIMEOUT_LIMIT	50000
 #define MT792X_USB_UDMA_IDLE_TIMEOUT	1000
+#define MT792X_USB_RESET_OK_TIME	600	/* s */
+
+/* How long the device must have been bound before the next USB reset,
+ * indexed by the number of resets counted. After the last one the driver
+ * stops resetting the device.
+ */
+static const unsigned long mt792xu_reset_wait[] = {
+	10 * HZ, 10 * HZ, 60 * HZ,
+};
+
+/* A USB reset unbinds the driver and probes the device again, so the
+ * resets are counted here, in a record keyed by the name of the USB
+ * device. The record is cleared when the USB core reports the device
+ * removed, unless this driver asked for a reset that no probe has
+ * followed yet: a reset that fails makes the USB core enumerate the
+ * device again, and the next probe counts it. Records are freed when
+ * the module is unloaded: there is one per device name.
+ */
+struct mt792xu_reset_rec {
+	struct list_head list;
+	time64_t reset_time;
+	unsigned int count;
+	bool issued;
+	char name[];
+};
+
+static LIST_HEAD(mt792xu_reset_recs);
+static DEFINE_MUTEX(mt792xu_reset_lock);
+
+static struct mt792xu_reset_rec *mt792xu_reset_rec_find(const char *name)
+{
+	struct mt792xu_reset_rec *rec;
+
+	list_for_each_entry(rec, &mt792xu_reset_recs, list) {
+		if (!strcmp(rec->name, name))
+			return rec;
+	}
+
+	return NULL;
+}
+
+static struct mt792xu_reset_rec *mt792xu_reset_rec_get(struct usb_device *udev)
+{
+	const char *name = dev_name(&udev->dev);
+	struct mt792xu_reset_rec *rec, *new;
+	size_t len = strlen(name) + 1;
+
+	/* Allocated before the lock is taken: nothing waits for memory
+	 * under it.
+	 */
+	new = kzalloc(struct_size(new, name, len), GFP_KERNEL);
+
+	mutex_lock(&mt792xu_reset_lock);
+
+	rec = mt792xu_reset_rec_find(name);
+	if (!rec && new) {
+		memcpy(new->name, name, len);
+		list_add(&new->list, &mt792xu_reset_recs);
+		rec = new;
+		new = NULL;
+	}
+
+	/* This driver asked for a reset that no probe has followed yet: the
+	 * next probe counts it. A stuck device can take a long time to be
+	 * enumerated again. The count is forgotten at the first error that
+	 * comes MT792X_USB_RESET_OK_TIME or more after the request. A
+	 * request that the USB core dropped counts the same way.
+	 */
+	if (rec && rec->issued) {
+		rec->issued = false;
+		if (rec->count < ARRAY_SIZE(mt792xu_reset_wait))
+			rec->count++;
+	}
+
+	mutex_unlock(&mt792xu_reset_lock);
+
+	kfree(new);
+
+	return rec;
+}
+
+static int mt792xu_usb_notify(struct notifier_block *nb, unsigned long action,
+			      void *data)
+{
+	struct usb_device *udev = data;
+	struct mt792xu_reset_rec *rec;
+
+	if (action != USB_DEVICE_REMOVE)
+		return NOTIFY_DONE;
+
+	/* The next device bound under this name starts from zero, unless a
+	 * reset asked for by this driver is still to be counted.
+	 */
+	mutex_lock(&mt792xu_reset_lock);
+	rec = mt792xu_reset_rec_find(dev_name(&udev->dev));
+	if (rec && !rec->issued)
+		rec->count = 0;
+	mutex_unlock(&mt792xu_reset_lock);
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block mt792xu_usb_nb = {
+	.notifier_call = mt792xu_usb_notify,
+};
+
+static unsigned int mt792xu_reset_count(struct mt792x_dev *dev)
+{
+	struct mt792xu_reset_rec *rec = dev->usb_reset_rec;
+	unsigned int count;
+
+	if (!rec)
+		return 0;
+
+	mutex_lock(&mt792xu_reset_lock);
+
+	/* An error MT792X_USB_RESET_OK_TIME or more after the last reset was
+	 * asked for is a new failure: the earlier resets are forgotten. Time
+	 * asleep counts.
+	 */
+	if (ktime_get_boottime_seconds() - rec->reset_time >=
+	    MT792X_USB_RESET_OK_TIME)
+		rec->count = 0;
+	count = rec->count;
+
+	mutex_unlock(&mt792xu_reset_lock);
+
+	return count;
+}
 
 static int mt792xu_read32(struct mt76_dev *dev, u32 addr, void *buf)
 {
@@ -25,32 +162,95 @@ static int mt792xu_read32(struct mt76_dev *dev, u32 addr, void *buf)
 static void mt792xu_reset_work(struct work_struct *work)
 {
 	struct mt792x_dev *dev =
-		container_of(work, struct mt792x_dev, usb_reset_work);
+		container_of(work, struct mt792x_dev, usb_reset_work.work);
 	struct usb_interface *usb_intf = to_usb_interface(dev->mt76.dev);
 
 	/* usb_reset_pending stays set: the device is reset at most once for
 	 * each binding. The USB core does not cancel the interface's reset
 	 * when the driver is unbound, so a second request could reset the
-	 * device that is probed next. The next probe starts with the flag
-	 * clear.
+	 * device that is probed next. Once the driver has given up, it
+	 * prints that and closes the interfaces instead, but only for a
+	 * device that is still attached; closing them also ends a scan in
+	 * flight.
 	 */
-	if (usb_intf && usb_get_intfdata(usb_intf) == dev)
+	if (dev->usb_reset_stop) {
+		if (interface_to_usbdev(usb_intf)->state ==
+		    USB_STATE_NOTATTACHED)
+			return;
+
+		dev_err(dev->mt76.dev,
+			"USB transport access failed (%d) after %u device resets, giving up; replug the device to try again\n",
+			dev->usb_reset_err,
+			(unsigned int)ARRAY_SIZE(mt792xu_reset_wait));
+		rtnl_lock();
+		cfg80211_shutdown_all_interfaces(mt76_hw(dev)->wiphy);
+		rtnl_unlock();
+		return;
+	}
+
+	if (usb_intf && usb_get_intfdata(usb_intf) == dev &&
+	    usb_intf->condition != USB_INTERFACE_UNBINDING &&
+	    usb_intf->condition != USB_INTERFACE_UNBOUND &&
+	    interface_to_usbdev(usb_intf)->state != USB_STATE_NOTATTACHED) {
+		if (dev->usb_reset_rec) {
+			mutex_lock(&mt792xu_reset_lock);
+			dev->usb_reset_rec->reset_time =
+				ktime_get_boottime_seconds();
+			dev->usb_reset_rec->issued = true;
+			mutex_unlock(&mt792xu_reset_lock);
+		}
+		dev_warn(dev->mt76.dev,
+			 "USB transport access failed (%d), queueing device reset\n",
+			 dev->usb_reset_err);
 		usb_queue_reset_device(usb_intf);
+	}
 }
 
 static void mt792xu_queue_usb_reset(struct mt792x_dev *dev, int err)
 {
+	u64 up = get_jiffies_64() - dev->usb_probe_jiffies;
+	unsigned long delay = 0;
+	unsigned int count;
+
+	might_sleep();
+
+	if (atomic_xchg(&dev->usb_reset_pending, 1))
+		return;
+
+	dev->usb_reset_err = err;
+
+	/* A USB reset probes the device again. If the error comes back each
+	 * time, wait before each reset, longest before the last, and then
+	 * stop. usb_reset_pending stays set, so the driver asks for the reset,
+	 * or gives up, once.
+	 */
+	count = mt792xu_reset_count(dev);
+	if (count >= ARRAY_SIZE(mt792xu_reset_wait)) {
+		/* Close the interfaces from the work: this caller may hold
+		 * the wiphy lock or the device mutex.
+		 */
+		dev->usb_reset_stop = true;
+		queue_delayed_work(system_freezable_wq, &dev->usb_reset_work,
+				   HZ);
+		return;
+	}
+
+	if (up < mt792xu_reset_wait[count])
+		delay = mt792xu_reset_wait[count] - up;
+
+	/* An unplug can show up as a failed transfer before the USB core
+	 * sees it. Wait at least a second, so that the disconnect cancels
+	 * the work first.
+	 */
+	delay = max_t(unsigned long, delay, HZ);
+
 	/* Use the freezable workqueue so that the reset does not run during
 	 * a system sleep: a suspended device is not reset, and until the
 	 * resume is over, the PM core holds the locks that the reset and its
-	 * unbind need. queue_work() fails once the teardown has disabled
-	 * the work.
+	 * unbind need. queue_delayed_work() fails once the teardown has
+	 * disabled the work.
 	 */
-	if (!atomic_xchg(&dev->usb_reset_pending, 1) &&
-	    queue_work(system_freezable_wq, &dev->usb_reset_work))
-		dev_warn(dev->mt76.dev,
-			 "USB transport access failed (%d), queueing device reset\n",
-			 err);
+	queue_delayed_work(system_freezable_wq, &dev->usb_reset_work, delay);
 }
 
 static u32 mt792xu_bus_hung_rr(struct mt76_dev *mdev, u32 offset)
@@ -108,7 +308,13 @@ static void mt792xu_ctrl_timeout(struct mt76_dev *mdev, int err)
 
 void mt792xu_reset_work_init(struct mt792x_dev *dev)
 {
-	INIT_WORK(&dev->usb_reset_work, mt792xu_reset_work);
+	struct usb_interface *usb_intf = to_usb_interface(dev->mt76.dev);
+
+	INIT_DELAYED_WORK(&dev->usb_reset_work, mt792xu_reset_work);
+	dev->usb_probe_jiffies = get_jiffies_64();
+	/* Without the record the resets are not counted, only spaced out. */
+	dev->usb_reset_rec =
+		mt792xu_reset_rec_get(interface_to_usbdev(usb_intf));
 	atomic_set(&dev->usb_reset_pending, 0);
 	dev->mt76.usb.ctrl_timeout = mt792xu_ctrl_timeout;
 }
@@ -116,11 +322,23 @@ EXPORT_SYMBOL_GPL(mt792xu_reset_work_init);
 
 void mt792xu_reset_work_cleanup(struct mt792x_dev *dev)
 {
+	struct usb_interface *usb_intf = to_usb_interface(dev->mt76.dev);
+
 	/* Every caller is tearing the device down. A control request that
 	 * fails from here on must not queue the work again.
 	 */
 	atomic_set(&dev->usb_reset_pending, 1);
-	disable_work_sync(&dev->usb_reset_work);
+	disable_delayed_work_sync(&dev->usb_reset_work);
+
+	/* An unplugged device: a reset asked for just before is not counted,
+	 * so the device plugged in next starts from zero.
+	 */
+	if (dev->usb_reset_rec &&
+	    interface_to_usbdev(usb_intf)->state == USB_STATE_NOTATTACHED) {
+		mutex_lock(&mt792xu_reset_lock);
+		dev->usb_reset_rec->issued = false;
+		mutex_unlock(&mt792xu_reset_lock);
+	}
 }
 EXPORT_SYMBOL_GPL(mt792xu_reset_work_cleanup);
 
@@ -513,6 +731,9 @@ void mt792xu_disconnect(struct usb_interface *usb_intf)
 {
 	struct mt792x_dev *dev = usb_get_intfdata(usb_intf);
 
+	/* The callers have disabled the USB reset work:
+	 * mt792xu_reset_work_cleanup().
+	 */
 	if (!dev)
 		return;
 
@@ -531,7 +752,6 @@ void mt792xu_disconnect(struct usb_interface *usb_intf)
 
 	cancel_work_sync(&dev->init_work);
 	mt76_worker_disable(&dev->mt76.tx_worker);
-	mt792xu_reset_work_cleanup(dev);
 
 	/* Even if the init work did not run, probe has submitted the RX
 	 * URBs, so the queues have to be torn down.
@@ -558,6 +778,27 @@ void mt792xu_disconnect(struct usb_interface *usb_intf)
 	mt76_free_device(&dev->mt76);
 }
 EXPORT_SYMBOL_GPL(mt792xu_disconnect);
+
+static int __init mt792xu_init(void)
+{
+	usb_register_notify(&mt792xu_usb_nb);
+
+	return 0;
+}
+module_init(mt792xu_init);
+
+static void __exit mt792xu_exit(void)
+{
+	struct mt792xu_reset_rec *rec, *tmp;
+
+	usb_unregister_notify(&mt792xu_usb_nb);
+
+	list_for_each_entry_safe(rec, tmp, &mt792xu_reset_recs, list) {
+		list_del(&rec->list);
+		kfree(rec);
+	}
+}
+module_exit(mt792xu_exit);
 
 MODULE_DESCRIPTION("MediaTek MT792x USB helpers");
 MODULE_LICENSE("Dual BSD/GPL");

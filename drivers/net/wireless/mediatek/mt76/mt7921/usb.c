@@ -253,8 +253,8 @@ static int mt7921u_probe(struct usb_interface *usb_intf,
 	return 0;
 
 error:
-	mt76u_queues_deinit(&dev->mt76);
 	mt792xu_reset_work_cleanup(dev);
+	mt76u_queues_deinit(&dev->mt76);
 
 	usb_set_intfdata(usb_intf, NULL);
 
@@ -339,6 +339,13 @@ static void mt7921u_disconnect(struct usb_interface *usb_intf)
 	struct mt792x_dev *dev = usb_get_intfdata(usb_intf);
 
 	if (dev) {
+		/* The USB reset work may still be waiting to run. Disable it
+		 * before the teardown: once the driver has given up, it would
+		 * close the interfaces, and the reset record must not change
+		 * after the cleanup has read the device's state.
+		 */
+		mt792xu_reset_work_cleanup(dev);
+
 		/* Same steps as PCIe and SDIO on removal. Reject unsolicited
 		 * MCU events, then stop the work and the timer that earlier
 		 * events armed. Free the scan events still queued.

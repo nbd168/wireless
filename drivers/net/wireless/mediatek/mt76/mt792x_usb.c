@@ -28,10 +28,14 @@ static void mt792xu_reset_work(struct work_struct *work)
 		container_of(work, struct mt792x_dev, usb_reset_work);
 	struct usb_interface *usb_intf = to_usb_interface(dev->mt76.dev);
 
+	/* usb_reset_pending stays set: the device is reset at most once for
+	 * each binding. The USB core does not cancel the interface's reset
+	 * when the driver is unbound, so a second request could reset the
+	 * device that is probed next. The next probe starts with the flag
+	 * clear.
+	 */
 	if (usb_intf && usb_get_intfdata(usb_intf) == dev)
 		usb_queue_reset_device(usb_intf);
-
-	atomic_set(&dev->usb_reset_pending, 0);
 }
 
 static void mt792xu_queue_usb_reset(struct mt792x_dev *dev, int err)
@@ -115,8 +119,8 @@ void mt792xu_reset_work_cleanup(struct mt792x_dev *dev)
 	/* Every caller is tearing the device down. A control request that
 	 * fails from here on must not queue the work again.
 	 */
+	atomic_set(&dev->usb_reset_pending, 1);
 	disable_work_sync(&dev->usb_reset_work);
-	atomic_set(&dev->usb_reset_pending, 0);
 }
 EXPORT_SYMBOL_GPL(mt792xu_reset_work_cleanup);
 

@@ -59,6 +59,14 @@ mt7921u_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb,
 			     1000, ep);
 	dev_kfree_skb(skb);
 
+	/* No command times out on this error, so no chip reset starts, and
+	 * a chip reset would send its commands over this endpoint too. Ask for
+	 * a USB reset. Once the bus is marked hung, the reset is already asked
+	 * for.
+	 */
+	if (ret == -EPROTO && !atomic_read(&dev->mt76.bus_hung))
+		mt792xu_bus_error(dev, ret);
+
 	return ret;
 }
 

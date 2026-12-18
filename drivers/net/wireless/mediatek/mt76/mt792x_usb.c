@@ -298,12 +298,16 @@ static void mt792xu_set_bus_hung(struct mt792x_dev *dev)
 	WRITE_ONCE(dev->mt76.bus, &mt792xu_bus_hung_ops);
 }
 
-static void mt792xu_ctrl_timeout(struct mt76_dev *mdev, int err)
+void mt792xu_bus_error(struct mt792x_dev *dev, int err)
 {
-	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
-
 	mt792xu_set_bus_hung(dev);
 	mt792xu_queue_usb_reset(dev, err);
+}
+EXPORT_SYMBOL_GPL(mt792xu_bus_error);
+
+static void mt792xu_ctrl_timeout(struct mt76_dev *mdev, int err)
+{
+	mt792xu_bus_error(container_of(mdev, struct mt792x_dev, mt76), err);
 }
 
 void mt792xu_reset_work_init(struct mt792x_dev *dev)
@@ -371,8 +375,7 @@ int mt792xu_reset_on_bus_error(struct mt792x_dev *dev)
 
 	err = mt792xu_check_bus(dev);
 	if (err) {
-		mt792xu_set_bus_hung(dev);
-		mt792xu_queue_usb_reset(dev, err);
+		mt792xu_bus_error(dev, err);
 
 		return err;
 	}

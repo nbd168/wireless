@@ -560,8 +560,12 @@ static int mt7921_cancel_remain_on_channel(struct ieee80211_hw *hw,
 	struct mt792x_phy *phy = mt792x_hw_phy(hw);
 
 	phy->roc_notify = false;
+	mt7921_abort_roc(phy, mvif);
 
-	return mt7921_abort_roc(phy, mvif);
+	/* The ROC state is dropped and its end is not reported later, so an
+	 * error here would leave the ROC on mac80211's list.
+	 */
+	return 0;
 }
 
 int mt7921_set_channel(struct mt76_phy *mphy)

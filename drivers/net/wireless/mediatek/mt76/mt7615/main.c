@@ -1292,6 +1292,9 @@ static int mt7615_suspend(struct ieee80211_hw *hw,
 	if (!mt7615_dev_running(dev))
 		err = mt76_connac_mcu_set_hif_suspend(&dev->mt76, true, true);
 
+	if (err < 0)
+		clear_bit(MT76_STATE_SUSPEND, &phy->mt76->state);
+
 	mt7615_mutex_release(dev);
 
 	return err;
@@ -1323,6 +1326,7 @@ static int mt7615_resume(struct ieee80211_hw *hw)
 
 		err = mt76_connac_mcu_set_hif_suspend(&dev->mt76, false, true);
 		if (err < 0) {
+			clear_bit(MT76_STATE_SUSPEND, &phy->mt76->state);
 			mt7615_mutex_release(dev);
 			return err;
 		}

@@ -533,6 +533,18 @@ struct sta_rec_mld {
 	} __packed link[3];
 } __packed;
 
+struct sta_rec_ttlm {
+	__le16 tag;
+	__le16 len;
+	u8 link_num;
+	u8 rsv[3];
+	struct {
+		__le16 wlan_id;
+		u8 bss_idx;
+		u8 tid_bitmap;
+	} __packed link[3];
+} __packed;
+
 struct sta_rec_eht_mld {
 	__le16 tag;
 	__le16 len;
@@ -593,6 +605,7 @@ struct bss_rlm_tlv {
 					 sizeof(struct sta_rec_eht) +		\
 					 sizeof(struct sta_rec_hdr_trans) +	\
 					 sizeof(struct sta_rec_mld) +		\
+					 sizeof(struct sta_rec_ttlm) +      \
 					 sizeof(struct tlv) * 2 +		\
 					 sizeof(struct sta_rec_remove))
 
@@ -832,4 +845,6 @@ struct mt7925_hybrid_mlo_ctrl {
 
 int mt7925_mcu_set_hybrid_mlo_ctrl(struct mt792x_dev *dev,
 				   const struct mt7925_hybrid_mlo_ctrl *ctrl);
+int mt792x_mcu_set_ttlm(struct mt792x_dev *dev, struct ieee80211_vif *vif,
+			struct ieee80211_neg_ttlm *neg_ttlm);
 #endif

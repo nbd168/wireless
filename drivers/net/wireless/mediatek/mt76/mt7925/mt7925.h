@@ -339,6 +339,13 @@ mt7925_mlo_is_emlsr(struct mt792x_phy *phy, struct ieee80211_vif *vif)
 	       hweight16(mvif->valid_links) < 3;
 }
 
+static inline u8 mt7925_ttlm_supported(struct mt792x_dev *dev)
+{
+	if (dev->phy.chip_cap & BIT_ULL(MT792x_CHIP_CAP_MLO_TTLM_SAME_EN))
+		return IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP_SAME;
+	return 0;
+}
+
 extern const struct ieee80211_ops mt7925_ops;
 
 int __mt7925_start(struct mt792x_phy *phy);

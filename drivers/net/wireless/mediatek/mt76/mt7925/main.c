@@ -287,7 +287,10 @@ int mt7925_init_mlo_caps(struct mt792x_phy *phy)
 
 	ext_capab[0].eml_capabilities = phy->eml_cap;
 	ext_capab[0].mld_capa_and_ops =
-		u16_encode_bits(0, IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS);
+		u16_encode_bits(0, IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS) |
+		u16_encode_bits(mt7925_ttlm_supported(phy->dev),
+				IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP);
+
 
 	wiphy->flags |= WIPHY_FLAG_SUPPORTS_MLO;
 	wiphy->iftype_ext_capab = ext_capab;
@@ -2369,6 +2372,53 @@ void mt7925_mlo_pm_work(struct work_struct *work)
 					    mt7925_mlo_pm_iter, dev);
 }
 
+static void
+mt7925_mlo_ttlm(struct mt792x_dev *dev, struct ieee80211_vif *vif)
+{
+	struct ieee80211_neg_ttlm *map = NULL;
+	struct ieee80211_neg_ttlm adv = {};
+	u8 mode = mt7925_ttlm_supported(dev);
+	int ret;
+
+	/* vif links and the AP sta are only stable under the wiphy mutex */
+	lockdep_assert_wiphy(mt76_hw(dev)->wiphy);
+
+	if (!mode || !ieee80211_vif_is_mld(vif) || !vif->cfg.assoc)
+		return;
+
+	dev_dbg(dev->mt76.dev,
+		"TTLM: map (valid 0x%x dormant 0x%x active 0x%x)\n",
+		vif->valid_links, vif->dormant_links,
+		vif->active_links);
+
+	if (vif->dormant_links & vif->valid_links) {
+		u16 links = vif->valid_links & ~vif->dormant_links;
+		int tid;
+
+		for (tid = 0; tid < IEEE80211_TTLM_NUM_TIDS; tid++) {
+			adv.downlink[tid] = links;
+			adv.uplink[tid] = links;
+		}
+		adv.valid = true;
+		map = &adv;
+	}
+
+	/* The FW defers the link steering while it is busy, so a failure
+	 * here is not transient and is not retried.
+	 */
+	ret = mt792x_mcu_set_ttlm(dev, vif, map);
+	if (ret) {
+		dev_warn(dev->mt76.dev, "TTLM: programming failed: %d\n", ret);
+		return;
+	}
+
+	dev_dbg(dev->mt76.dev,
+		"TTLM: programmed %s map (valid_links=0x%x active_links=0x%x dormant_links=0x%x)\n",
+		!map ? "default" : "target",
+		vif->valid_links, vif->active_links,
+		vif->dormant_links);
+}
+
 void mt7925_scan_work(struct work_struct *work)
 {
 	struct mt792x_phy *phy;
@@ -3100,6 +3150,9 @@ static void mt7925_vif_cfg_changed(struct ieee80211_hw *hw,
 		}
 	}
 
+	if (changed & (BSS_CHANGED_MLD_TTLM | BSS_CHANGED_MLD_VALID_LINKS))
+		mt7925_mlo_ttlm(dev, vif);
+
 	mt792x_mutex_release(dev);
 
 	if (vif->type == NL80211_IFTYPE_NAN &&
@@ -3354,6 +3407,103 @@ mt7925_can_activate_links(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		return true;
 
 	return !(active_links & ~mvif->valid_links);
+}
+
+static bool mt7925_ttlm_busy(struct mt792x_dev *dev)
+{
+	unsigned long *state = &dev->mt76.phy.state;
+
+	return test_bit(MT76_HW_SCANNING, state) ||
+	       test_bit(MT76_HW_SCHED_SCANNING, state) ||
+	       test_bit(MT76_STATE_ROC, state);
+}
+
+static enum ieee80211_neg_ttlm_res
+mt7925_can_neg_ttlm(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+		    struct ieee80211_neg_ttlm *neg_ttlm)
+{
+	struct mt792x_dev *dev = mt792x_hw_dev(hw);
+	u16 advertised_dormant;
+	u16 link_union = 0;
+	u8 mode, i;
+
+	mode = u16_get_bits(hw->wiphy->iftype_ext_capab[0].mld_capa_and_ops,
+			    IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP);
+
+	mode = mode & mt7925_ttlm_supported(dev);
+	if (!mode)
+		return NEG_TTLM_RES_REJECT;
+
+	if (mt7925_ttlm_busy(dev)) {
+		dev_dbg(dev->mt76.dev, "TTLM: scan/ROC in progress, rejecting\n");
+		return NEG_TTLM_RES_REJECT;
+	}
+
+	/* Only support MLO interfaces */
+	if (!ieee80211_vif_is_mld(vif)) {
+		dev_dbg(dev->mt76.dev, "TTLM: Not an MLO interface\n");
+		return NEG_TTLM_RES_REJECT;
+	}
+
+	if (!neg_ttlm) {
+		dev_dbg(dev->mt76.dev, "TTLM: NULL negotiation data\n");
+		return NEG_TTLM_RES_REJECT;
+	}
+
+	for (i = 0; i < IEEE80211_TTLM_NUM_TIDS; i++) {
+		u16 map = neg_ttlm->uplink[i];
+
+		/* DL/UL must be symmetric (single per-link bitmap in FW cmd) */
+		if (neg_ttlm->downlink[i] != neg_ttlm->uplink[i]) {
+			dev_dbg(dev->mt76.dev,
+				"TTLM: TID %d asymmetric DL(0x%x) != UL(0x%x)\n",
+				i, neg_ttlm->downlink[i], neg_ttlm->uplink[i]);
+			return NEG_TTLM_RES_REJECT;
+		}
+
+		/* Each TID's links must be within the associated links */
+		if (map & ~vif->valid_links) {
+			dev_dbg(dev->mt76.dev,
+				"TTLM: TID %d links 0x%x not in valid_links 0x%x\n",
+				i, map, vif->valid_links);
+			return NEG_TTLM_RES_REJECT;
+		}
+
+		/* SUPP_SAME: reject any TID deviating from TID 0's mapping */
+		if (mode ==
+		    IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP_SAME &&
+		    map != neg_ttlm->uplink[0]) {
+			dev_dbg(dev->mt76.dev,
+				"TTLM: TID %d map 0x%x != TID0 0x%x (SAME mode)\n",
+				i, map, neg_ttlm->uplink[0]);
+			return NEG_TTLM_RES_REJECT;
+		}
+
+		link_union |= map;
+	}
+
+	/* HW handles at most 2 links active simultaneously */
+	if (hweight16(link_union) > 2) {
+		dev_dbg(dev->mt76.dev,
+			"TTLM: too many links in mapping 0x%x (max 2)\n",
+			link_union);
+		return NEG_TTLM_RES_REJECT;
+	}
+
+	advertised_dormant = vif->dormant_links & ~vif->suspended_links;
+	if (!(link_union & ~advertised_dormant)) {
+		dev_dbg(dev->mt76.dev,
+			"TTLM: no usable link in mapping 0x%x (dormant 0x%x)\n",
+			link_union, advertised_dormant);
+		return NEG_TTLM_RES_REJECT;
+	}
+
+	dev_dbg(dev->mt76.dev,
+		"TTLM: Accepting negotiation (%s) - link union 0x%x\n",
+		mode == IEEE80211_MLD_CAP_OP_TID_TO_LINK_MAP_NEG_SUPP_DIFF ?
+		"per-TID" : "uniform", link_union);
+
+	return NEG_TTLM_RES_ACCEPT;
 }
 
 static int mt7925_assign_vif_chanctx(struct ieee80211_hw *hw,
@@ -3764,6 +3914,7 @@ const struct ieee80211_ops mt7925_ops = {
 	.can_activate_links = mt7925_can_activate_links,
 	.change_vif_links = mt7925_change_vif_links,
 	.change_sta_links = mt7925_change_sta_links,
+	.can_neg_ttlm = mt7925_can_neg_ttlm,
 	.rfkill_poll = mt7925_rfkill_poll,
 
 	.switch_vif_chanctx = mt7925_switch_vif_chanctx,

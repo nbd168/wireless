@@ -4928,3 +4928,86 @@ int mt7925_mcu_set_hybrid_mlo_ctrl(struct mt792x_dev *dev,
 	return mt76_mcu_send_msg(&dev->mt76, MCU_UNI_CMD(HYBRID_MLO), &req,
 				 sizeof(req), true);
 }
+
+int mt792x_mcu_set_ttlm(struct mt792x_dev *dev, struct ieee80211_vif *vif,
+			struct ieee80211_neg_ttlm *neg_ttlm)
+{
+	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+	struct mt792x_bss_conf *pri_mconf;
+	struct mt792x_link_sta *pri_mlink;
+	struct sta_rec_ttlm *ttlm;
+	struct ieee80211_sta *sta;
+	struct mt792x_sta *msta;
+	unsigned long valid_links;
+	struct sk_buff *skb;
+	struct tlv *tlv;
+	u8 link_id, link_num = 0;
+
+	if (!mt7925_ttlm_supported(dev))
+		return -EOPNOTSUPP;
+
+	if (!ieee80211_vif_is_mld(vif)) {
+		dev_dbg(dev->mt76.dev, "TTLM: cannot configure on non-MLO vif\n");
+		return -EINVAL;
+	}
+
+	rcu_read_lock();
+	sta = ieee80211_find_sta(vif, vif->cfg.ap_addr);
+	rcu_read_unlock();
+	if (!sta) {
+		dev_dbg(dev->mt76.dev, "TTLM: no AP sta %pM\n",
+			vif->cfg.ap_addr);
+		return -ENOENT;
+	}
+	msta = (struct mt792x_sta *)sta->drv_priv;
+
+	pri_mlink = mt792x_sta_to_link(msta, msta->deflink_id);
+	pri_mconf = mt792x_vif_to_link(mvif, msta->deflink_id);
+	if (!pri_mlink || !pri_mconf)
+		return -EINVAL;
+
+	skb = __mt76_connac_mcu_alloc_sta_req(&dev->mt76, &pri_mconf->mt76,
+					      &pri_mlink->wcid,
+					      MT7925_STA_UPDATE_MAX_SIZE);
+	if (IS_ERR(skb))
+		return PTR_ERR(skb);
+
+	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_TTLM, sizeof(*ttlm));
+	ttlm = (struct sta_rec_ttlm *)tlv;
+
+	valid_links = vif->valid_links;
+	for_each_set_bit(link_id, &valid_links, IEEE80211_MLD_MAX_NUM_LINKS) {
+		struct mt792x_link_sta *mlink;
+		struct mt792x_bss_conf *mconf;
+		u8 tid_bitmap = 0xff;
+
+		mlink = mt792x_sta_to_link(msta, link_id);
+		mconf = mt792x_vif_to_link(mvif, link_id);
+
+		if (!mlink || !mconf || link_num >= ARRAY_SIZE(ttlm->link))
+			continue;
+
+		if (neg_ttlm && neg_ttlm->valid) {
+			int tid;
+
+			tid_bitmap = 0;
+			for (tid = 0; tid < IEEE80211_TTLM_NUM_TIDS; tid++)
+				if (neg_ttlm->uplink[tid] & BIT(link_id))
+					tid_bitmap |= BIT(tid);
+		}
+
+		ttlm->link[link_num].wlan_id = cpu_to_le16(mlink->wcid.idx);
+		ttlm->link[link_num].bss_idx = mconf->mt76.idx;
+		ttlm->link[link_num].tid_bitmap = tid_bitmap;
+		link_num++;
+
+		dev_dbg(dev->mt76.dev,
+			"TTLM: link=%u bss=%u wcid=%u tid_bitmap=0x%02x\n",
+			link_id, mconf->mt76.idx, mlink->wcid.idx, tid_bitmap);
+	}
+
+	ttlm->link_num = link_num;
+
+	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+				     MCU_UNI_CMD(STA_REC_UPDATE), true);
+}
